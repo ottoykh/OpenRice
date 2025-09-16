@@ -1,0 +1,349 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Menu Gallery with Keyword Search & Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; margin: 20px; background: #f4f4f4; }
+  h3 { text-align: left; margin-bottom: 30px; }
+
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 20px;
+  }
+
+  .card {
+    background: #fff;
+    border-radius: 8px;
+    padding: 10px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+    cursor: pointer;
+    transition: transform 0.2s;
+  }
+  .card:hover { transform: translateY(-5px); }
+  .card img { width: 100%; border-radius: 6px; object-fit: cover; height: 150px; }
+  .card-title { font-weight: bold; margin-top: 10px; font-size: 14px; text-align: center; }
+
+  #viewerOverlay, #searchOverlay {
+    display: none;
+    position: fixed;
+    top:0; left:0; width:100%; height:100%;
+    background: rgba(0,0,0,0.85);
+    z-index:9999;
+    padding:40px;
+    box-sizing:border-box;
+    color:#fff;
+  }
+
+  #searchOverlay { flex-direction: row; width: 100%; height: 100%; display: none; }
+
+  #closeBtn, #closeSearchBtn {
+    position: absolute;
+    top:20px;
+    left:40px;
+    background:black; color:#fff;
+    border:none; padding:6px 10px; font-weight:bold;
+    border-radius:4px; cursor:pointer;
+  }
+
+  .viewer-images, .search-images { display:flex; flex-wrap:wrap; gap:20px; justify-content:center; }
+  .viewer-images img, .search-images img {
+    max-width: 220px; width:100%; border-radius:6px; cursor:pointer;
+    transition: transform 0.2s;
+  }
+  .search-images img:hover { transform: scale(1.05); }
+
+  .shop-block { margin-bottom:40px; padding:10px; border-radius:8px; transition: background 0.6s; }
+  .shop-title { font-size:20px; font-weight:bold; margin-bottom:10px; }
+  .keyword-count { font-size:16px; color:#ff0000; margin-left:10px; }
+  .snippet { font-size:14px; color:#ddd; margin:8px 0; }
+  .highlight { background:#ffcc00; color:black; padding:0 2px; border-radius:2px; }
+
+  #searchPanel {
+    position: fixed; top:20px; right:20px; width:250px;
+    background:#fff; border-radius:8px; box-shadow:0 2px 10px rgba(0,0,0,0.2);
+    padding:12px; z-index:10000;
+  }
+  #searchInput { width:100%; padding:6px 8px; margin-top:5px; border-radius:4px; border:1px solid #ccc; box-sizing:border-box; }
+
+  #resultSummary { font-size:14px; margin:15px 0; }
+  #searchResultsContainer { width:70%; overflow-y:auto; padding-left:20px; box-sizing:border-box; }
+  #mapContainer { width:30%; height:100%; position:relative; }
+  #map { width:100%; height:100%; border-radius:8px; background:#ccc; }
+  #mapMessage {
+    position:absolute; top:50%; left:50%;
+    transform:translate(-50%,-50%);
+    color:white; font-size:14px; text-align:center;
+    display:none;
+  }
+    @media (max-width: 768px) {
+    /* On mobile, stack vertically */
+    #searchOverlay {
+      flex-direction: column;
+      padding: 10px;
+    }
+    #mapContainer, #searchResultsContainer {
+      width: 100% !important;
+      height: 50% !important; /* each half of vertical space */
+      margin: 0;
+      padding: 0;
+    }
+  }
+</style>
+</head>
+<body>
+<h3>Menu Gallery</h3>
+<div class="gallery" id="gallery"></div>
+
+<!-- Viewer Overlay -->
+<div id="viewerOverlay">
+  <button id="closeBtn">×</button>
+  <div class="viewer-images" id="viewerImages"></div>
+</div>
+
+<!-- Search Overlay -->
+<div id="searchOverlay">
+  <button id="closeSearchBtn">×</button>
+  <div id="mapContainer">
+    <div id="map"></div>
+    <div id="mapMessage"></div>
+  </div>
+  <div id="searchResultsContainer">
+    <div id="resultSummary"></div>
+    <div id="searchResults"></div>
+  </div>
+</div>
+
+<!-- Floating Search Panel -->
+<div id="searchPanel">
+  <input type="text" id="searchInput" placeholder="Enter keyword...">
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const gallery = document.getElementById('gallery');
+const viewerOverlay = document.getElementById('viewerOverlay');
+const viewerImages = document.getElementById('viewerImages');
+const searchOverlay = document.getElementById('searchOverlay');
+const searchResults = document.getElementById('searchResults');
+const searchInput = document.getElementById('searchInput');
+const resultSummary = document.getElementById('resultSummary');
+const mapMessage = document.getElementById('mapMessage');
+
+let map = null;
+let markersLayer = null;
+let menusData = [];
+let geoData = [];
+
+// Close buttons
+document.getElementById('closeBtn').onclick = () => {
+  viewerOverlay.style.display = 'none';
+  viewerImages.innerHTML = '';
+};
+document.getElementById('closeSearchBtn').onclick = () => {
+  searchOverlay.style.display = 'none';
+  searchResults.innerHTML = '';
+  resultSummary.textContent = '';
+  mapMessage.style.display = 'none';
+  if (markersLayer) markersLayer.clearLayers();
+};
+
+// Helpers
+function getImageId(src) {
+  if (!src) return "";
+  return src.split('/').pop().replace(/\.[^/.]+$/,'');
+}
+function normalizeName(name) {
+  return name ? name.trim().toLowerCase() : '';
+}
+
+// Load JSON data
+async function loadData() {
+  try {
+    const menuResp = await fetch('combined.json');
+    if (!menuResp.ok) throw new Error('Failed to load combined.json');
+    const menus = await menuResp.json();
+    menusData = Object.values(menus).filter(m=>m.images && m.images.length>0);
+
+    const geoResp = await fetch('output.geojson');
+    if (!geoResp.ok) throw new Error('Failed to load output.geojson');
+    const geoJson = await geoResp.json();
+    geoData = geoJson.features || [];
+
+    // Attach coordinates to menus
+    menusData.forEach(menu => {
+      const geoFeature = geoData.find(f=>f.properties && normalizeName(f.properties.name)===normalizeName(menu.name));
+      if (geoFeature && geoFeature.geometry && geoFeature.geometry.coordinates) {
+        const [lng, lat] = geoFeature.geometry.coordinates.map(Number);
+        if (!isNaN(lat) && !isNaN(lng)) menu.coordinates=[lat,lng];
+        menu.address = geoFeature.properties.address || 'Address not available';
+      }
+    });
+
+    displayGallery(menusData);
+  } catch(err) { console.error(err); alert('Error loading data'); }
+}
+
+// Map init
+function initMap() {
+  if (!map) {
+    map = L.map('map').setView([22.3193,114.1694],11);
+    L.tileLayer('https://cartodb-basemaps-a.global.ssl.fastly.net/light_all/{z}/{x}/{y}{r}.png', {
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> &copy; <a href="https://carto.com/">CARTO</a>',
+  subdomains: 'abcd',
+  maxZoom: 19
+}).addTo(map);
+
+    markersLayer = L.layerGroup().addTo(map);
+  }
+  setTimeout(()=>map.invalidateSize(),300);
+}
+
+// Display gallery
+function displayGallery(menus) {
+  gallery.innerHTML='';
+  menus.forEach(menu=>{
+    const card=document.createElement('div'); card.className='card';
+    const img=document.createElement('img'); img.src=menu.images[0];
+    img.alt=`Menu image for ${menu.name}`;
+    img.onerror=()=>{img.src='fallback.jpg';};
+    img.onclick=()=>openViewer(menu);
+    const title=document.createElement('div'); title.className='card-title';
+    title.textContent=menu.name;
+    card.appendChild(img); card.appendChild(title); gallery.appendChild(card);
+  });
+}
+
+// Open viewer
+function openViewer(menu) {
+  viewerImages.innerHTML='';
+  menu.images.forEach(src=>{
+    if(!src) return;
+    const img=document.createElement('img'); img.src=src;
+    img.alt=`Menu image for ${menu.name}`;
+    img.onerror=()=>{img.src='fallback.jpg';};
+    img.onclick=()=>{ window.location.href=`ocr.html?${getImageId(src)}`; };
+    viewerImages.appendChild(img);
+  });
+  viewerOverlay.style.display='block';
+}
+
+// Debounce
+function debounce(fn,delay=300){ let t; return (...args)=>{ clearTimeout(t); t=setTimeout(()=>fn.apply(this,args),delay); }; }
+
+// Search
+function doSearch() {
+  const query = searchInput.value.trim().toLowerCase();
+  searchResults.innerHTML=''; resultSummary.textContent=''; mapMessage.style.display='none';
+  if(markersLayer) markersLayer.clearLayers();
+
+  if(!query){ searchOverlay.style.display='none'; return; }
+
+  searchOverlay.style.display='flex';
+  initMap();
+
+  const keywords = query.split(/\s+/).filter(Boolean);
+  const results = [];
+
+  menusData.forEach(menu=>{
+    if(!menu.pages||!Array.isArray(menu.pages)) return;
+    let count=0, snippets=[], matchingPageIds=new Set();
+    menu.pages.forEach(page=>{
+      if(!page.texts||!Array.isArray(page.texts)||!page.id) return;
+      let pageMatch=false;
+      page.texts.forEach(txt=>{
+        const lowered = txt.toLowerCase();
+        let matched = keywords.some(kw=>lowered.includes(kw));
+        if(matched){
+          count++; pageMatch=true;
+          let snippet=txt;
+          keywords.forEach(kw=>{ snippet=snippet.replace(new RegExp(`(${kw})`,'gi'),'<span class="highlight">$1</span>'); });
+          snippets.push(snippet);
+        }
+      });
+      if(pageMatch) matchingPageIds.add(page.id);
+    });
+    if(count>0) results.push({menu,count,snippets,matchingPageIds:Array.from(matchingPageIds)});
+  });
+
+  if(results.length===0){
+    resultSummary.textContent='No shops matched your query';
+    mapMessage.textContent='No locations to display'; mapMessage.style.display='block';
+    map.setView([22.3193,114.1694],11);
+    return;
+  }
+
+  resultSummary.textContent=`${results.length} shops matched`;
+  const bounds=L.latLngBounds();
+  let hasValidMarkers=false;
+
+  results.sort((a,b)=>b.count-a.count);
+  results.forEach(item=>{
+    const block=document.createElement('div');
+    block.className='shop-block';
+    block.id = `shop-${item.menu.name.replace(/\s+/g,'-').toLowerCase()}`;
+
+    const title=document.createElement('div'); title.className='shop-title';
+    title.innerHTML=`${item.menu.name} <span class="keyword-count">(${item.count} matches)</span>`;
+    block.appendChild(title);
+
+    item.snippets.slice(0,3).forEach(snip=>{
+      const div=document.createElement('div'); div.className='snippet'; div.innerHTML=snip; block.appendChild(div);
+    });
+
+    const imgContainer=document.createElement('div'); imgContainer.className='search-images';
+    item.menu.images.forEach(src=>{
+      if(!src) return;
+      const imageId=getImageId(src);
+      if(item.matchingPageIds.includes(imageId)){
+        const img=document.createElement('img'); img.src=src;
+        img.alt=`Menu image for ${item.menu.name}`;
+        img.onerror=()=>{img.src='fallback.jpg';};
+        img.onclick=()=>{ window.location.href=`ocr.html?${imageId}`; };
+        imgContainer.appendChild(img);
+      }
+    });
+    block.appendChild(imgContainer);
+    searchResults.appendChild(block);
+
+    // MAP MARKER (simple red dot, no shadow)
+    if(item.menu.coordinates){
+      const [lat,lng]=item.menu.coordinates;
+      if(!isNaN(lat)&&!isNaN(lng)){
+        const redDot = L.divIcon({
+        className: "custom-red-dot",
+        html: '<div style="width:12px;height:12px;background:red;border-radius:50%;border:0.5px solid black;"></div>',
+        iconSize: [12, 12],
+        iconAnchor: [6, 6]
+      });
+
+        const marker=L.marker([lat,lng],{icon:redDot}).addTo(markersLayer);
+        marker.bindPopup(`<b>${item.menu.name}</b><br>${item.menu.address||'No address'}`);
+
+        marker.on('click', ()=>{
+          const target=document.getElementById(`shop-${item.menu.name.replace(/\s+/g,'-').toLowerCase()}`);
+          if(target){
+            target.scrollIntoView({behavior:'auto', block:'start'});
+          }
+        });
+
+        bounds.extend([lat,lng]);
+        hasValidMarkers=true;
+      }
+    }
+  });
+
+  if(hasValidMarkers) map.fitBounds(bounds,{padding:[50,50]});
+  else { mapMessage.textContent='No locations available for matching shops'; mapMessage.style.display='block'; map.setView([22.3193,114.1694],11); }
+
+  map.invalidateSize();
+}
+
+searchInput.addEventListener('input', debounce(doSearch,300));
+loadData();
+</script>
+</body>
+</html>

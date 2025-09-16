@@ -1,0 +1,245 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>OCR Viewer</title>
+<style>
+  :root { --gap: 18px; --bg: #f4f4f4; }
+  body { font-family: Arial, Helvetica, sans-serif; margin: 20px; background: var(--bg); color:#111; }
+  .wrap { max-width: 1400px; margin: 0 auto; }
+  .title { margin-bottom: 12px; }
+
+  /* Back button */
+  .back-btn {
+    display:inline-block;
+    margin-bottom: 15px;
+    padding:8px 14px;
+    background:gray;
+    color:#fff;
+    border:none;
+    border-radius:6px;
+    cursor:pointer;
+    font-size:12px;
+    font-weight:bold;
+  }
+  .back-btn:hover { background:#555; }
+
+  .container { display:flex; gap: var(--gap); align-items:flex-start; }
+  .left, .right { background: #fff; border-radius:8px; padding:12px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+  .left { flex: 0 0 auto; }
+  .right { flex: 0 0 auto; position: relative; }
+  .image-wrapper { position: relative; display:block; width: 700px; max-width: 80vw; }
+  .image-wrapper img { display:block; width:100%; height:auto; }
+  .overlay-canvas { position: absolute; top:0; left:0; pointer-events:none; }
+  .mirror-wrap { position: relative; background: #fff; border-radius:6px; box-sizing:border-box; }
+  .mirror-body { position: relative; overflow: visible; }
+  .mirror-text {
+    position:absolute; box-sizing:border-box; padding:2px 6px;
+    background: rgba(255,255,255,0.95);
+    cursor: pointer;
+    font-size: 12px; line-height: 1.2;
+    white-space: nowrap; overflow: visible; width: auto;
+  }
+  textarea.editor {
+    width: 100%; height: 100%; box-sizing: border-box;
+    border: none; resize: none; padding: 2px 4px;
+    font-family: inherit; font-size: inherit; line-height: inherit;
+    background: #ffffe0;
+  }
+  .save-btn { margin-top:12px; padding:8px 14px; background:#36cfc9; border:none; border-radius:4px; cursor:pointer; font-weight:bold; }
+  .save-btn:hover { background:#13a8a8; color:#fff; }
+  .file-input { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- 🔙 Back button -->
+    <button class="back-btn" onclick="goBack()">← Back</button>
+
+    <div class="file-input">
+      <input type="text" id="filenameInput" placeholder="Enter filename (e.g., 697344_010)">
+      <button id="loadBtn">Load</button>
+    </div>
+
+    <div class="container">
+      <div class="left" id="leftBox">
+        <div class="image-wrapper" id="imageWrapper">
+          <img id="ocrImage" src="" alt="OCR image">
+          <canvas id="leftCanvas" class="overlay-canvas"></canvas>
+        </div>
+      </div>
+      <div class="right" id="rightBox">
+        <div class="mirror-wrap" id="mirrorWrap">
+          <div class="mirror-body" id="mirrorBody"></div>
+        </div>
+        <button class="save-btn" id="saveBtn">Save JSON</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+const imgEl = document.getElementById('ocrImage');
+const leftCanvas = document.getElementById('leftCanvas');
+const mirrorWrap = document.getElementById('mirrorWrap');
+const mirrorBody = document.getElementById('mirrorBody');
+const saveBtn = document.getElementById('saveBtn');
+const filenameInput = document.getElementById('filenameInput');
+const loadBtn = document.getElementById('loadBtn');
+
+let ocrData = [];
+let dpr = window.devicePixelRatio || 1;
+
+function color(i){
+  const palette = ['#ff4d4f','#36cfc9','#597ef7','#ffd666','#9254de','#ffa94d','#73d13d','#ff85c0'];
+  return palette[i % palette.length];
+}
+
+async function loadFiles(filename) {
+  if (!filename) return;
+  const imgFile = `images/${filename}.jpg`;
+  const jsonFile = `images/results_traditional/${filename}.json`;
+
+  try {
+    const resp = await fetch(jsonFile);
+    if (!resp.ok) throw new Error('Failed to load JSON');
+    ocrData = await resp.json();
+    imgEl.src = imgFile;
+  } catch (error) {
+    console.error('Error loading files:', error);
+    alert('Failed to load files. Please check the filename and try again.');
+  }
+}
+
+function bboxFromPositions(pos) {
+  const xs = pos.map(p=>p[0]);
+  const ys = pos.map(p=>p[1]);
+  return {
+    x1: Math.min(...xs),
+    y1: Math.min(...ys),
+    w: Math.max(...xs) - Math.min(...xs),
+    h: Math.max(...ys) - Math.min(...ys)
+  };
+}
+
+function updateOverlays(){
+  if (!imgEl.naturalWidth) return;
+  const dispW = imgEl.clientWidth;
+  const dispH = imgEl.clientHeight;
+  const scale = dispW / imgEl.naturalWidth;
+
+  leftCanvas.style.width = dispW + 'px';
+  leftCanvas.style.height = dispH + 'px';
+  leftCanvas.width  = Math.round(dispW * dpr);
+  leftCanvas.height = Math.round(dispH * dpr);
+  const ctx = leftCanvas.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,dispW,dispH);
+
+  mirrorWrap.style.width = dispW + 'px';
+  mirrorWrap.style.height = dispH + 'px';
+  mirrorBody.style.width = dispW + 'px';
+  mirrorBody.style.height = dispH + 'px';
+  mirrorBody.innerHTML = '';
+
+  ocrData.forEach((it, idx) => {
+    const bb = bboxFromPositions(it.position);
+    const left = bb.x1 * scale;
+    const top  = bb.y1 * scale;
+    const height = Math.max(12, bb.h * scale);
+
+    // Draw bounding box
+    ctx.beginPath();
+    it.position.forEach((p,i) => {
+      const x = p[0]*scale, y = p[1]*scale;
+      if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    });
+    ctx.closePath();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = color(idx);
+    ctx.stroke();
+
+    // Text overlay
+    const div = document.createElement('div');
+    div.className = 'mirror-text';
+    div.style.left = left + 'px';
+    div.style.top  = top + 'px';
+    div.style.height = height + 'px';
+    div.style.border = '2px solid ' + color(idx);
+    div.textContent = it.text || '';
+
+    // Editable on double-click
+    div.ondblclick = () => {
+      const ta = document.createElement('textarea');
+      ta.className = 'editor';
+      ta.value = it.text || '';
+      div.innerHTML = '';
+      div.appendChild(ta);
+      ta.focus();
+
+      function saveEdit() {
+        it.text = ta.value;
+        div.textContent = it.text;
+      }
+      ta.addEventListener('blur', saveEdit);
+      ta.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          ta.blur();
+        }
+      });
+    };
+
+    mirrorBody.appendChild(div);
+  });
+}
+
+// Save OCR JSON
+saveBtn.onclick = () => {
+  const filename = filenameInput.value || 'ocr_updated';
+  const blob = new Blob([JSON.stringify(ocrData, null, 2)], {type: "application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${filename}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
+// Load files
+loadBtn.onclick = () => {
+  const filename = filenameInput.value.trim();
+  if (filename) {
+    loadFiles(filename);
+  } else {
+    alert('Please enter a filename');
+  }
+};
+
+// Back button handler
+function goBack() {
+  if (document.referrer && document.referrer !== window.location.href) {
+    window.history.back();
+  } else {
+    window.location.href = "index.html"; // fallback page
+  }
+}
+
+// Init
+(function init(){
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(updateOverlays);
+    ro.observe(imgEl);
+  }
+  window.addEventListener('resize', updateOverlays);
+  imgEl.onload = updateOverlays;
+
+  const query = window.location.search.slice(1); // ?filename
+  if (query) {
+    filenameInput.value = query;
+    loadFiles(query);
+  }
+})();
+</script>
+</body>
+</html>
